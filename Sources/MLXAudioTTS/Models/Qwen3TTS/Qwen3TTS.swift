@@ -402,6 +402,32 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
         if onAudioChunk != nil {
             speechTokenizer.decoder.resetStreamingState()
+            if let refCodes {
+                // Prime the stateful decoder with the ICL reference codes, but
+                // discard their waveform so streaming begins with target audio.
+                // The non-streaming path decodes the same prefix and trims it.
+                // Keep vocoder activation memory bounded. A 300-token reference
+                // chunk expands to roughly 24 seconds of waveform and exceeds
+                // the iOS high-water limit even with the memory entitlement.
+                let referenceChunkSize = max(1, min(streamingChunkSize, 12))
+                let referenceTokenCount = refCodes.dim(-1)
+                var referenceStart = 0
+                while referenceStart < referenceTokenCount {
+                    try Task.checkCancellation()
+                    let referenceEnd = min(
+                        referenceStart + referenceChunkSize,
+                        referenceTokenCount
+                    )
+                    let referenceChunk = refCodes[
+                        0..., 0..., referenceStart ..< referenceEnd
+                    ]
+                    let discardedReferenceAudio =
+                        speechTokenizer.decoder.streamingStep(referenceChunk)
+                    eval(discardedReferenceAudio)
+                    referenceStart = referenceEnd
+                    Memory.clearCache()
+                }
+            }
         }
         defer {
             if onAudioChunk != nil {
