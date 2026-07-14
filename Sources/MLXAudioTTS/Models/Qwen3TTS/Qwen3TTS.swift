@@ -264,6 +264,37 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         return concatenated([codecBosEmbed, refCodecEmbed], axis: 1)
     }
 
+    /// Match Qwen3-TTS `generate_icl_prompt(non_streaming_mode: false)`.
+    ///
+    /// The reference codec stream is overlaid with the text stream. Any text
+    /// beyond the reference codec duration is returned for the autoregressive
+    /// loop to consume; when codec is longer, text is right-padded with TTS pad.
+    static func prepareStreamingICLOverlay(
+        textEmbed: MLXArray,
+        codecEmbed: MLXArray,
+        ttsPadEmbed: MLXArray
+    ) -> (inputEmbed: MLXArray, trailingTextHidden: MLXArray) {
+        let textLength = textEmbed.dim(1)
+        let codecLength = codecEmbed.dim(1)
+
+        if textLength > codecLength {
+            return (
+                textEmbed[0..., 0 ..< codecLength, 0...] + codecEmbed,
+                textEmbed[0..., codecLength ..< textLength, 0...]
+            )
+        }
+
+        var paddedTextEmbed = textEmbed
+        if textLength < codecLength {
+            let padding = broadcast(
+                ttsPadEmbed,
+                to: [textEmbed.dim(0), codecLength - textLength, ttsPadEmbed.dim(-1)]
+            )
+            paddedTextEmbed = concatenated([textEmbed, padding], axis: 1)
+        }
+        return (paddedTextEmbed + codecEmbed, ttsPadEmbed)
+    }
+
     private func referenceAudioContext(for refAudio: MLXArray) -> ReferenceAudioContext {
         guard let speechTokenizer, let talkerConfig = config.talkerConfig else {
             fatalError("Speech tokenizer/config not loaded")
@@ -319,7 +350,10 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         streamingInterval: Double = 2.0,
         onToken: ((Int) -> Void)? = nil,
         onInfo: ((AudioGenerationInfo) -> Void)? = nil,
-        onAudioChunk: ((MLXArray) -> Void)? = nil
+        onAudioChunk: ((MLXArray) -> Void)? = nil,
+        streamingReferenceCancellationCheck: () throws -> Void = {
+            try Task.checkCancellation()
+        }
     ) throws -> MLXArray {
         guard let speechTokenizer, let tokenizer else {
             throw AudioGenerationError.modelNotInitialized(
@@ -402,36 +436,36 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
 
         if onAudioChunk != nil {
             speechTokenizer.decoder.resetStreamingState()
-            if let refCodes {
-                // Prime the stateful decoder with the ICL reference codes, but
-                // discard their waveform so streaming begins with target audio.
-                // The non-streaming path decodes the same prefix and trims it.
-                // Keep vocoder activation memory bounded. A 300-token reference
-                // chunk expands to roughly 24 seconds of waveform and exceeds
-                // the iOS high-water limit even with the memory entitlement.
-                let referenceChunkSize = max(1, min(streamingChunkSize, 12))
-                let referenceTokenCount = refCodes.dim(-1)
-                var referenceStart = 0
-                while referenceStart < referenceTokenCount {
-                    try Task.checkCancellation()
-                    let referenceEnd = min(
-                        referenceStart + referenceChunkSize,
-                        referenceTokenCount
-                    )
-                    let referenceChunk = refCodes[
-                        0..., 0..., referenceStart ..< referenceEnd
-                    ]
-                    let discardedReferenceAudio =
-                        speechTokenizer.decoder.streamingStep(referenceChunk)
-                    eval(discardedReferenceAudio)
-                    referenceStart = referenceEnd
-                    Memory.clearCache()
-                }
-            }
         }
         defer {
             if onAudioChunk != nil {
                 speechTokenizer.decoder.resetStreamingState()
+            }
+        }
+        if onAudioChunk != nil, let refCodes {
+            // Prime the stateful decoder with the ICL reference codes, but
+            // discard their waveform so streaming begins with target audio.
+            // The non-streaming path decodes the same prefix and trims it.
+            // Keep vocoder activation memory bounded. A 300-token reference
+            // chunk expands to roughly 24 seconds of waveform and exceeds
+            // the iOS high-water limit even with the memory entitlement.
+            let referenceChunkSize = max(1, min(streamingChunkSize, 12))
+            let referenceTokenCount = refCodes.dim(-1)
+            var referenceStart = 0
+            while referenceStart < referenceTokenCount {
+                try streamingReferenceCancellationCheck()
+                let referenceEnd = min(
+                    referenceStart + referenceChunkSize,
+                    referenceTokenCount
+                )
+                let referenceChunk = refCodes[
+                    0..., 0..., referenceStart ..< referenceEnd
+                ]
+                let discardedReferenceAudio =
+                    speechTokenizer.decoder.streamingStep(referenceChunk)
+                eval(discardedReferenceAudio)
+                referenceStart = referenceEnd
+                Memory.clearCache()
             }
         }
 
@@ -804,25 +838,15 @@ public final class Qwen3TTSModel: Module, SpeechGenerationModel, @unchecked Send
         let combinedTextIds = concatenated([conditioning.referenceTextTokenIDs, targetTextIds], axis: 1)
         var textEmbed = talker.textProjection(talker.getTextEmbeddings()(combinedTextIds))
         textEmbed = concatenated([textEmbed, ttsEosEmbed], axis: 1)
-        let textLen = textEmbed.dim(1)
-
         let refCodes = conditioning.referenceSpeechCodes
         let codecEmbedIcl = codecEmbedIcl(from: refCodes, talkerConfig: talkerConfig)
-
-        let codecPadEmbed = talker.getInputEmbeddings()(
-            MLXArray([Int32(talkerConfig.codecPadId)]).reshaped(1, 1)
+        let iclOverlay = Self.prepareStreamingICLOverlay(
+            textEmbed: textEmbed,
+            codecEmbed: codecEmbedIcl,
+            ttsPadEmbed: ttsPadEmbed
         )
-        let textWithCodecPad = textEmbed + broadcast(
-            codecPadEmbed,
-            to: [1, textLen, codecPadEmbed.dim(-1)]
-        )
-        let codecWithTextPad = codecEmbedIcl + broadcast(
-            ttsPadEmbed,
-            to: [1, codecEmbedIcl.dim(1), ttsPadEmbed.dim(-1)]
-        )
-
-        let iclInputEmbed = concatenated([textWithCodecPad, codecWithTextPad], axis: 1)
-        let trailingTextHidden = ttsPadEmbed
+        let iclInputEmbed = iclOverlay.inputEmbed
+        let trailingTextHidden = iclOverlay.trailingTextHidden
 
         let codecPrefill: [Int32] = if let langId = conditioning.codecLanguageID {
             [

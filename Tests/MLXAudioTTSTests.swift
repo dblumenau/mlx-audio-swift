@@ -707,6 +707,19 @@ private func collectQwen3TTSStream(
     return (tokenCount, infoCount, lastAudio)
 }
 
+private func makeTinyQwen3TTSConditioning(
+    referenceFrames: Int = 3
+) -> Qwen3TTSModel.Qwen3TTSReferenceConditioning {
+    let codes = (0 ..< (referenceFrames * 2)).map { Int32($0 % 32) }
+    return Qwen3TTSModel.Qwen3TTSReferenceConditioning(
+        speakerEmbedding: nil,
+        referenceSpeechCodes: MLXArray(codes).reshaped(1, 2, referenceFrames),
+        referenceTextTokenIDs: MLXArray([Int32(8), Int32(9)]).reshaped(1, 2),
+        resolvedLanguage: "english",
+        codecLanguageID: 3057
+    )
+}
+
 private struct FakeFishTokenizer: FishSpeechTokenizing {
     let vocabSize = 8_192
     let eosTokenID = 99
@@ -956,6 +969,136 @@ struct Qwen3TTSTests {
         #expect(conditioning.codecLanguageID == 3057)
     }
 
+    @Test func streamingICLOverlayReturnsTextBeyondReferenceCodec() {
+        let textEmbed = MLXArray([
+            Float(10), 11,
+            20, 21,
+            30, 31,
+            40, 41
+        ]).reshaped(1, 4, 2)
+        let codecEmbed = MLXArray([
+            Float(1), 2,
+            3, 4
+        ]).reshaped(1, 2, 2)
+        let ttsPadEmbed = MLXArray([Float(90), 91]).reshaped(1, 1, 2)
+
+        let prepared = Qwen3TTSModel.prepareStreamingICLOverlay(
+            textEmbed: textEmbed,
+            codecEmbed: codecEmbed,
+            ttsPadEmbed: ttsPadEmbed
+        )
+
+        #expect(prepared.inputEmbed.shape == [1, 2, 2])
+        #expect(prepared.inputEmbed.asArray(Float.self) == [11, 13, 23, 25])
+        #expect(prepared.trailingTextHidden.shape == [1, 2, 2])
+        #expect(prepared.trailingTextHidden.asArray(Float.self) == [30, 31, 40, 41])
+    }
+
+    @Test func streamingICLOverlayPadsTextWhenReferenceCodecIsLonger() {
+        let textEmbed = MLXArray([
+            Float(10), 11,
+            20, 21
+        ]).reshaped(1, 2, 2)
+        let codecEmbed = MLXArray([
+            Float(1), 2,
+            3, 4,
+            5, 6,
+            7, 8
+        ]).reshaped(1, 4, 2)
+        let ttsPadEmbed = MLXArray([Float(90), 91]).reshaped(1, 1, 2)
+
+        let prepared = Qwen3TTSModel.prepareStreamingICLOverlay(
+            textEmbed: textEmbed,
+            codecEmbed: codecEmbed,
+            ttsPadEmbed: ttsPadEmbed
+        )
+
+        #expect(prepared.inputEmbed.shape == [1, 4, 2])
+        #expect(prepared.inputEmbed.asArray(Float.self) == [
+            11, 13,
+            23, 25,
+            95, 97,
+            97, 99
+        ])
+        #expect(prepared.trailingTextHidden.shape == [1, 1, 2])
+        #expect(prepared.trailingTextHidden.asArray(Float.self) == [90, 91])
+    }
+
+    @Test func streamingICLOverlayUsesPadTailWhenLengthsMatch() {
+        let textEmbed = MLXArray([
+            Float(10), 11,
+            20, 21
+        ]).reshaped(1, 2, 2)
+        let codecEmbed = MLXArray([
+            Float(1), 2,
+            3, 4
+        ]).reshaped(1, 2, 2)
+        let ttsPadEmbed = MLXArray([Float(90), 91]).reshaped(1, 1, 2)
+
+        let prepared = Qwen3TTSModel.prepareStreamingICLOverlay(
+            textEmbed: textEmbed,
+            codecEmbed: codecEmbed,
+            ttsPadEmbed: ttsPadEmbed
+        )
+
+        #expect(prepared.inputEmbed.shape == [1, 2, 2])
+        #expect(prepared.inputEmbed.asArray(Float.self) == [11, 13, 23, 25])
+        #expect(prepared.trailingTextHidden.shape == [1, 1, 2])
+        #expect(prepared.trailingTextHidden.asArray(Float.self) == [90, 91])
+    }
+
+    @Test func preparedConditioningUsesStreamingICLPrefixAndTextTail() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "fixed_voice",
+            includeSpeechEncoder: false
+        )
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let tokenizer = try #require(fixture.model.tokenizer)
+        let talkerConfig = try #require(fixture.model.config.talkerConfig)
+        let conditioning = makeTinyQwen3TTSConditioning(referenceFrames: 2)
+        let text = "target voice prompt one two three four five"
+
+        let targetChatText = "<|im_start|>assistant\n\(text)<|im_end|>\n<|im_start|>assistant\n"
+        let targetTokenIDs = tokenizer.encode(text: targetChatText).map { Int32($0) }
+        let targetCount = targetTokenIDs.count
+        let targetStart = min(3, targetCount)
+        let targetEnd = max(targetStart, targetCount - 5)
+        let targetTextIDs = MLXArray(
+            Array(targetTokenIDs[targetStart ..< targetEnd])
+        ).reshaped(1, -1)
+
+        let ttsEosToken = MLXArray([Int32(fixture.model.config.ttsEosTokenId)]).reshaped(1, 1)
+        let ttsEosEmbed = fixture.model.talker.textProjection(
+            fixture.model.talker.getTextEmbeddings()(ttsEosToken)
+        )
+        let allTextIDs = concatenated(
+            [conditioning.referenceTextTokenIDs, targetTextIDs],
+            axis: 1
+        )
+        let allTextEmbed = concatenated([
+            fixture.model.talker.textProjection(
+                fixture.model.talker.getTextEmbeddings()(allTextIDs)
+            ),
+            ttsEosEmbed
+        ], axis: 1)
+        let codecLength = conditioning.referenceSpeechCodes.dim(-1) + 1
+        #expect(allTextEmbed.dim(1) > codecLength)
+
+        let prepared = try fixture.model.prepareICLGenerationInputs(
+            text: text,
+            conditioning: conditioning
+        )
+        let expectedTail = allTextEmbed[0..., codecLength..., 0...]
+
+        // English codec prefix without a speaker is five frames after the
+        // three role frames. Streaming ICL adds only codec BOS + ref frames.
+        #expect(prepared.0.dim(1) == 8 + codecLength)
+        #expect(prepared.0.dim(1) != 8 + allTextEmbed.dim(1) + codecLength)
+        #expect(prepared.1.shape == expectedTail.shape)
+        #expect(prepared.1.asArray(Float.self) == expectedTail.asArray(Float.self))
+        #expect(talkerConfig.codecLanguageId?["english"] == conditioning.codecLanguageID)
+    }
+
     @Test func generateFromPreparedConditioningSupportsDirectAndStreamingCalls() async throws {
         let fixture = try await makeTinyQwen3TTSModel(
             ttsModelType: "voice_design",
@@ -998,6 +1141,78 @@ struct Qwen3TTSTests {
         #expect(streamResult.infoCount == 1)
         #expect(streamResult.lastAudio != nil)
         #expect(streamResult.lastAudio?.ndim == 1)
+    }
+
+    @Test func streamingReferenceCancellationResetsPartiallyPrimedDecoder() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "fixed_voice",
+            includeSpeechEncoder: false
+        )
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let decoder = try #require(fixture.model.speechTokenizer?.decoder)
+        let conditioning = makeTinyQwen3TTSConditioning()
+        var cancellationChecks = 0
+
+        do {
+            _ = try fixture.model.generateVoiceDesign(
+                text: "target voice prompt one two three four five",
+                instruct: nil,
+                language: "english",
+                conditioning: conditioning,
+                refAudio: nil,
+                refText: nil,
+                temperature: 0.7,
+                topK: 50,
+                topP: 0.95,
+                repetitionPenalty: 1.0,
+                minP: 0,
+                maxTokens: 2,
+                streamingInterval: 0.05,
+                onAudioChunk: { _ in },
+                streamingReferenceCancellationCheck: {
+                    cancellationChecks += 1
+                    if cancellationChecks == 2 {
+                        throw CancellationError()
+                    }
+                }
+            )
+            Issue.record("Expected cancellation during reference priming")
+        } catch is CancellationError {
+            // The second check runs after one reference chunk has initialized state.
+        }
+
+        #expect(cancellationChecks == 2)
+        #expect(decoder.transformerCache == nil)
+    }
+
+    @Test func repeatedPreparedConditioningStreamsResetDecoderState() async throws {
+        let fixture = try await makeTinyQwen3TTSModel(
+            ttsModelType: "fixed_voice",
+            includeSpeechEncoder: false
+        )
+        defer { cleanupTemporaryArtifactDirectory(fixture.tokenizerDirectory) }
+        let decoder = try #require(fixture.model.speechTokenizer?.decoder)
+        let conditioning = makeTinyQwen3TTSConditioning(referenceFrames: 4)
+        let parameters = GenerateParameters(
+            maxTokens: 2,
+            temperature: 0.7,
+            topP: 0.95,
+            repetitionPenalty: 1.0
+        )
+
+        for seed in 0 ..< 2 {
+            MLXRandom.seed(UInt64(seed))
+            let result = try await collectQwen3TTSStream(
+                fixture.model.generateStream(
+                    text: "target voice prompt one two three four five",
+                    conditioning: conditioning,
+                    generationParameters: parameters,
+                    streamingInterval: 0.05
+                )
+            )
+            #expect(result.lastAudio != nil)
+            #expect(decoder.transformerCache == nil)
+        }
     }
 
     @Test func rawReferenceAPIsStillWorkThroughTheCompatibilityWrapper() async throws {
